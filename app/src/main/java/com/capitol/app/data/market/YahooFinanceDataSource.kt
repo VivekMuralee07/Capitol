@@ -162,9 +162,35 @@ class YahooFinanceDataSource(
     suspend fun dayMovers(market: MoversMarket, count: Int = 25): Pair<List<com.capitol.app.data.live.LiveQuote>, List<com.capitol.app.data.live.LiveQuote>> =
         withContext(Dispatchers.IO) { screen(market, gainers = true, count) to screen(market, gainers = false, count) }
 
-    private fun screen(market: MoversMarket, gainers: Boolean, count: Int): List<com.capitol.app.data.live.LiveQuote> {
-        val body = screenerQuery(market, gainers, count).toString()
-            .toRequestBody("application/json".toMediaType())
+    /**
+     * Top gainers and losers within a market-cap tier ([count] candidates per side, so live ticks can re-rank).
+     * US: one screener query per side filtered by the tier's dollar range. India: the top 500 NSE companies
+     * ranked by market cap (two 250-row pages, cached briefly), sliced by rank as SEBI/AMFI define the tiers;
+     * ranking by size avoids depending on which currency Yahoo reports Indian market caps in.
+     */
+    suspend fun capMovers(market: MoversMarket, tier: CapTier, count: Int = 25): Pair<List<com.capitol.app.data.live.LiveQuote>, List<com.capitol.app.data.live.LiveQuote>> =
+        withContext(Dispatchers.IO) {
+            when (market) {
+                MoversMarket.US -> screen(screenerQuery(market, true, count, tier)) to screen(screenerQuery(market, false, count, tier))
+                MoversMarket.INDIA -> tierSlice(rankedByCap(market), tier, count)
+            }
+        }
+
+    @Volatile private var rankedCache: Triple<MoversMarket, Long, List<com.capitol.app.data.live.LiveQuote>>? = null
+
+    /** The market's 500 largest companies, largest first (cached for [RANK_CACHE_MS]). */
+    private fun rankedByCap(market: MoversMarket): List<com.capitol.app.data.live.LiveQuote> {
+        rankedCache?.let { (m, at, list) -> if (m == market && System.currentTimeMillis() - at < RANK_CACHE_MS && list.isNotEmpty()) return list }
+        val list = screen(rankQuery(market, 0, 250)) + screen(rankQuery(market, 250, 250))
+        if (list.isNotEmpty()) rankedCache = Triple(market, System.currentTimeMillis(), list)
+        return list
+    }
+
+    private fun screen(market: MoversMarket, gainers: Boolean, count: Int): List<com.capitol.app.data.live.LiveQuote> =
+        screen(screenerQuery(market, gainers, count))
+
+    private fun screen(query: JsonObject): List<com.capitol.app.data.live.LiveQuote> {
+        val body = query.toString().toRequestBody("application/json".toMediaType())
         repeat(2) {
             val c = crumb ?: obtainCrumb() ?: throw MarketDataException("Couldn't get a Yahoo session for the market screener")
             val url = "$base/v1/finance/screener".toHttpUrl().newBuilder()
@@ -314,14 +340,39 @@ class YahooFinanceDataSource(
             "operands" to JsonArray(operands.map { when (it) { is JsonObject -> it; is Number -> JsonPrimitive(it); else -> JsonPrimitive(it.toString()) } }),
         ))
 
-        internal fun screenerQuery(market: MoversMarket, gainers: Boolean, count: Int): JsonObject {
+        private const val RANK_CACHE_MS = 4 * 60_000L
+
+        /** Splits a largest-first list into [tier] and returns its top gainers / losers ([count] each). */
+        internal fun tierSlice(ranked: List<com.capitol.app.data.live.LiveQuote>, tier: CapTier, count: Int): Pair<List<com.capitol.app.data.live.LiveQuote>, List<com.capitol.app.data.live.LiveQuote>> {
+            val slice = ranked.withIndex().filter { it.index in tier.indiaRanks }.map { it.value }
+            return slice.filter { it.changePercent > 0 }.sortedByDescending { it.changePercent }.take(count) to
+                slice.filter { it.changePercent < 0 }.sortedBy { it.changePercent }.take(count)
+        }
+
+        /** Companies of [market] sorted by market cap, largest first ([offset]/[size] page, size ≤ 250). */
+        internal fun rankQuery(market: MoversMarket, offset: Int, size: Int): JsonObject {
+            val filters = mutableListOf<Any>(q("EQ", "region", market.region))
+            if (market.exchanges.isNotEmpty()) filters += q("OR", *market.exchanges.map { q("EQ", "exchange", it) }.toTypedArray())
+            return JsonObject(mapOf(
+                "offset" to JsonPrimitive(offset), "size" to JsonPrimitive(size),
+                "sortField" to JsonPrimitive("intradaymarketcap"), "sortType" to JsonPrimitive("DESC"),
+                "quoteType" to JsonPrimitive("EQUITY"), "userId" to JsonPrimitive(""), "userIdType" to JsonPrimitive("guid"),
+                "query" to (if (filters.size == 1) filters[0] as JsonObject else q("AND", *filters.toTypedArray())),
+            ))
+        }
+
+        /** Gainers/losers query; with a [tier], filtered to that tier's dollar market-cap range (US). */
+        internal fun screenerQuery(market: MoversMarket, gainers: Boolean, count: Int, tier: CapTier? = null): JsonObject {
+            val capFilters = if (tier == null) listOf(q("GTE", "intradaymarketcap", 2_000_000_000L))
+                else listOfNotNull(q("GTE", "intradaymarketcap", tier.usMin), tier.usMax?.let { q("LT", "intradaymarketcap", it) })
             val filters = mutableListOf<Any>(
                 if (gainers) q("GT", "percentchange", 0) else q("LT", "percentchange", 0),
                 q("EQ", "region", market.region),
-                q("GTE", "intradaymarketcap", 2_000_000_000L),
-                q("GTE", "intradayprice", market.minPrice),
-                q("GT", "dayvolume", 15_000),
             )
+            filters.addAll(capFilters)
+            // Small caps: allow lower prices but require real liquidity.
+            filters += q("GTE", "intradayprice", if (tier == CapTier.SMALL) 1.0 else market.minPrice)
+            filters += q("GT", "dayvolume", if (tier == CapTier.SMALL) 100_000 else 15_000)
             if (market.exchanges.isNotEmpty()) filters += q("OR", *market.exchanges.map { q("EQ", "exchange", it) }.toTypedArray())
             return JsonObject(mapOf(
                 "offset" to JsonPrimitive(0), "size" to JsonPrimitive(count),

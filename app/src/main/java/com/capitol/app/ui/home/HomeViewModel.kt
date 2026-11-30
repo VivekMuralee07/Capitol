@@ -36,6 +36,7 @@ data class HomeState(
     /** Live price for the hero symbol, shown in the hero header. */
     val heroQuote: com.capitol.app.data.live.LiveQuote? = null,
     val moversUniverse: com.capitol.app.analysis.Universe = com.capitol.app.analysis.Universe.NIFTY50,
+    val moversTier: com.capitol.app.data.market.CapTier = com.capitol.app.data.market.CapTier.LARGE,
     val gainers: List<com.capitol.app.data.live.LiveQuote> = emptyList(),
     /** True when movers come from the whole market (Yahoo screener); false while falling back to the index list. */
     val moversWholeMarket: Boolean = false,
@@ -56,7 +57,8 @@ class HomeViewModel(private val c: AppContainer) : ViewModel() {
 
     private var active = false
     /** Whole-market mover candidates per tab (today's top ~25 gainers + ~25 losers), refreshed every few minutes. */
-    private val marketMovers = java.util.concurrent.ConcurrentHashMap<com.capitol.app.analysis.Universe, List<String>>()
+    private val marketMovers = java.util.concurrent.ConcurrentHashMap<Pair<com.capitol.app.analysis.Universe, com.capitol.app.data.market.CapTier>, List<String>>()
+    private fun moversKey() = _state.value.moversUniverse to _state.value.moversTier
     private var moversJob: kotlinx.coroutines.Job? = null
 
     init {
@@ -98,7 +100,17 @@ class HomeViewModel(private val c: AppContainer) : ViewModel() {
     fun setHeroRange(r: ChartRange) { _state.value = _state.value.copy(heroRange = r); loadHero() }
 
     fun setMoversUniverse(u: com.capitol.app.analysis.Universe) {
-        _state.value = _state.value.copy(moversUniverse = u, moversWholeMarket = marketMovers.containsKey(u))
+        _state.value = _state.value.copy(moversUniverse = u)
+        onMoversChanged()
+    }
+
+    fun setMoversTier(t: com.capitol.app.data.market.CapTier) {
+        _state.value = _state.value.copy(moversTier = t)
+        onMoversChanged()
+    }
+
+    private fun onMoversChanged() {
+        _state.value = _state.value.copy(moversWholeMarket = marketMovers.containsKey(moversKey()))
         updateWatch()
         applyLive(c.live.quotes.value)
         if (active) startMovers()
@@ -109,26 +121,27 @@ class HomeViewModel(private val c: AppContainer) : ViewModel() {
         moversJob?.cancel()
         moversJob = viewModelScope.launch {
             while (true) {
-                loadMarketMovers(_state.value.moversUniverse)
+                loadMarketMovers(_state.value.moversUniverse, _state.value.moversTier)
                 kotlinx.coroutines.delay(MOVERS_REFRESH_MS)
             }
         }
     }
 
-    private suspend fun loadMarketMovers(u: com.capitol.app.analysis.Universe) {
+    private suspend fun loadMarketMovers(u: com.capitol.app.analysis.Universe, tier: com.capitol.app.data.market.CapTier) {
         val market = marketFor(u)
-        val result = runCatching { c.market.dayMovers(market) }
-            .onFailure { com.capitol.app.diagnostics.Diagnostics.info("Movers", "market screener failed (${market.label}): ${it.message}") }
+        val key = u to tier
+        val result = runCatching { c.market.capMovers(market, tier) }
+            .onFailure { com.capitol.app.diagnostics.Diagnostics.info("Movers", "market screener failed (${market.label} ${tier.label}): ${it.message}") }
             .getOrNull()
         val (g, l) = result ?: (emptyList<com.capitol.app.data.live.LiveQuote>() to emptyList())
         if (g.isEmpty() && l.isEmpty()) {
-            // Keep any earlier whole-market list; otherwise fall back to the index constituents.
-            if (_state.value.moversUniverse == u) _state.value = _state.value.copy(moversWholeMarket = marketMovers.containsKey(u))
+            // Keep any earlier list; large caps otherwise fall back to the index constituents.
+            if (moversKey() == key) { _state.value = _state.value.copy(moversWholeMarket = marketMovers.containsKey(key)); applyLive(c.live.quotes.value) }
             return
         }
         c.live.seed(g + l)
-        marketMovers[u] = (g + l).map { it.symbol.uppercase() }.distinct()
-        if (_state.value.moversUniverse == u) {
+        marketMovers[key] = (g + l).map { it.symbol.uppercase() }.distinct()
+        if (moversKey() == key) {
             _state.value = _state.value.copy(moversWholeMarket = true)
             updateWatch()
             applyLive(c.live.quotes.value)
@@ -148,7 +161,9 @@ class HomeViewModel(private val c: AppContainer) : ViewModel() {
         if (on) { updateWatch(); startMovers() } else { moversJob?.cancel(); c.live.release(OWNER) }
     }
 
-    private fun moverSymbols(): List<String> = _state.value.moversUniverse.let { marketMovers[it] ?: it.symbols }
+    /** Candidates for the selected market + tier; without screener data, large caps fall back to the index list. */
+    private fun moverSymbols(): List<String> = marketMovers[moversKey()]
+        ?: if (_state.value.moversTier == com.capitol.app.data.market.CapTier.LARGE) _state.value.moversUniverse.symbols else emptyList()
 
     private fun updateWatch() {
         if (!active) return

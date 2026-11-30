@@ -92,5 +92,8 @@ class MarketRepository(
     /** Whole-market top gainers/losers for today (Yahoo screener, on-device whichever data source is set). */
     suspend fun dayMovers(market: MoversMarket) = yahoo.dayMovers(market)
 
+    /** Top gainers/losers within a market-cap tier (large / mid / small). */
+    suspend fun capMovers(market: MoversMarket, tier: CapTier) = yahoo.capMovers(market, tier)
+
     companion object { private const val CACHE_MS = 60_000L; private const val FUND_MS = 12 * 3_600_000L }
 }
