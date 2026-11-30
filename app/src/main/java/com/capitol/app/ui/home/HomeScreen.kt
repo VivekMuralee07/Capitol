@@ -117,7 +117,7 @@ fun HomeScreen(
         onDispose { lifecycle.removeObserver(obs); vm.setActive(false) }
     }
     HomeContent(st, isDark, onToggleTheme, { vm.refresh(force = true) }, vm::selectHero, onOpenSymbol, onOpenAgent, onOpenPortfolio, onOpenSettings, onOpenScreener,
-        onHeroRange = vm::setHeroRange, onMoversUniverse = vm::setMoversUniverse)
+        onHeroRange = vm::setHeroRange, onMoversUniverse = vm::setMoversUniverse, onMoversTier = vm::setMoversTier)
 }
 
 /** Stateless home page, rendered from [HomeState] (also used by screenshot tests). */
@@ -135,6 +135,7 @@ fun HomeContent(
     onOpenScreener: () -> Unit = {},
     onHeroRange: (com.capitol.app.data.market.ChartRange) -> Unit = {},
     onMoversUniverse: (com.capitol.app.analysis.Universe) -> Unit = {},
+    onMoversTier: (com.capitol.app.data.market.CapTier) -> Unit = {},
 ) {
     @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
     androidx.compose.material3.pulltorefresh.PullToRefreshBox(isRefreshing = st.loading && st.hero != null, onRefresh = onRefresh, modifier = Modifier.fillMaxSize()) {
@@ -160,7 +161,7 @@ fun HomeContent(
                     if (st.indices.isEmpty() && st.loading) items(4) { ShimmerBox(Modifier.size(160.dp, 120.dp)) }
                 }
             }
-            item { MoversSection(st, onMoversUniverse, onOpenSymbol) }
+            item { MoversSection(st, onMoversUniverse, onMoversTier, onOpenSymbol) }
             if (st.signals.isNotEmpty()) {
                 item { SectionTitle("Watchlist signal heatmap") }
                 item { SignalHeatmap(st.signals, onOpenSymbol) }
@@ -464,7 +465,8 @@ private fun marketOpen(i: MarketIndex): Boolean = when (i.region) {
 }
 
 @Composable
-private fun MoversSection(st: HomeState, onUniverse: (com.capitol.app.analysis.Universe) -> Unit, onOpen: (String) -> Unit) {
+private fun MoversSection(st: HomeState, onUniverse: (com.capitol.app.analysis.Universe) -> Unit,
+                          onTier: (com.capitol.app.data.market.CapTier) -> Unit, onOpen: (String) -> Unit) {
     val open = if (st.moversUniverse == com.capitol.app.analysis.Universe.US_LARGE) com.capitol.app.data.market.MarketHours.usOpen()
         else com.capitol.app.data.market.MarketHours.indiaOpen()
     Column {
@@ -474,15 +476,23 @@ private fun MoversSection(st: HomeState, onUniverse: (com.capitol.app.analysis.U
         }
         com.capitol.app.ui.components.PillTabs(listOf(com.capitol.app.analysis.Universe.NIFTY50, com.capitol.app.analysis.Universe.US_LARGE),
             st.moversUniverse, { HomeViewModel.marketFor(it).label }, onUniverse)
+        Spacer(Modifier.height(6.dp))
+        com.capitol.app.ui.components.PillTabs(com.capitol.app.data.market.CapTier.entries, st.moversTier, { it.label }, onTier)
+        val market = HomeViewModel.marketFor(st.moversUniverse)
         Text(
-            if (st.moversWholeMarket) "Whole market · excludes penny & illiquid stocks"
-            else "From ${st.moversUniverse.label} (market-wide list unavailable)",
+            when {
+                st.moversWholeMarket -> st.moversTier.describe(market)
+                st.moversTier == com.capitol.app.data.market.CapTier.LARGE -> "From ${st.moversUniverse.label} (market-wide list unavailable)"
+                else -> "${st.moversTier.label} list unavailable right now — Settings → Diagnostics has the reason"
+            },
             style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 4.dp),
         )
         Spacer(Modifier.height(6.dp))
         if (st.gainers.isEmpty() && st.losers.isEmpty()) {
-            ShimmerBox(Modifier.fillMaxWidth().height(180.dp))
+            // Mid/small tiers have no fallback list: say so instead of shimmering forever.
+            if (!st.moversWholeMarket && st.moversTier != com.capitol.app.data.market.CapTier.LARGE) Unit
+            else ShimmerBox(Modifier.fillMaxWidth().height(180.dp))
         } else Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             MoversColumn("Top gainers", st.gainers, CapitolColors.market.bull, Modifier.weight(1f), onOpen)
             MoversColumn("Top losers", st.losers, CapitolColors.market.bear, Modifier.weight(1f), onOpen)
